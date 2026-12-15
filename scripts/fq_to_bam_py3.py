@@ -21,15 +21,16 @@ def get_file_handle(fn, rw='r'):
         exit(1)
 
 # return the reverse complement of a string
-RC_DICT = {'A':'T','C':'G','G':'C','T':'A','N':'N'}
+RC_TABLE = str.maketrans('ACGTNacgtn', 'TGCANtgcan')
 def RC(s):
-    return ''.join(RC_DICT[n] for n in s[::-1])
+    return s.translate(RC_TABLE)[::-1]
 
 f = open(RLIST,'r')
 rDict = {}
 for line in f:
-    #rDict[line.strip()] = ['','','','']
-    rDict[line.strip()] = [[],[]]
+    rid = line.strip()
+    if rid:
+        rDict[rid] = [[],[]]
 f.close()
 
 if not sys.stdin.isatty():
@@ -44,56 +45,66 @@ fo_2 = get_file_handle(OUT_R2, 'w')
 tt = time.time()
 nWritten = 0
 for line in input_stream:
-    if len(line) and line[0] != '#':
-        splt  = line.strip().split('\t')
-        rnm   = splt[0]
-        flag  = int(splt[1])
+    if not rDict:
+        continue
+    if not line or line[0] == '#' or line[0] == '@':
+        continue
+    tab1 = line.find('\t')
+    if tab1 == -1:
+        continue
+    rnm = line[:tab1]
 
-        # if readname ends in '/1' or '/2', let this take precedence over sam flags,
-        # which may be absent if both reads in the pair are unmapped.
-        first_in_pair_suffix  = False
-        second_in_pair_suffix = False
-        read_is_paired_suffix = False
-        if rnm[-2:] == '/1':
-            first_in_pair_suffix = True
-        elif rnm[-2:] == '/2':
-            second_in_pair_suffix = True
-        if first_in_pair_suffix or second_in_pair_suffix:
-            rnm = rnm[:-2]
-            read_is_paired_suffix = True
+    # if readname ends in '/1' or '/2', let this take precedence over sam flags,
+    # which may be absent if both reads in the pair are unmapped.
+    first_in_pair_suffix  = False
+    second_in_pair_suffix = False
+    read_is_paired_suffix = False
+    if rnm.endswith('/1'):
+        first_in_pair_suffix = True
+        rnm = rnm[:-2]
+        read_is_paired_suffix = True
+    elif rnm.endswith('/2'):
+        second_in_pair_suffix = True
+        rnm = rnm[:-2]
+        read_is_paired_suffix = True
 
-        if rnm not in rDict:
-            continue
+    if rnm not in rDict:
+        continue
 
-        if flag&2048:    # skip supplementary alignments
-            continue
-        
-        if flag&16:
-            rdat = RC(splt[9])
-            qdat = splt[10][::-1]
-        else:
-            rdat = splt[9]
-            qdat = splt[10]
+    splt = line.rstrip('\r\n').split('\t')
+    if len(splt) < 11:
+        continue
+    flag = int(splt[1])
 
-        if flag&1 or read_is_paired_suffix:
-            if flag&64 or first_in_pair_suffix:
-                rDict[rnm][0] = [rdat, qdat]
-            elif flag&128 or second_in_pair_suffix:
-                rDict[rnm][1] = [rdat, qdat]
+    if flag&2048:    # skip supplementary alignments
+        continue
+    
+    if flag&16:
+        rdat = RC(splt[9])
+        qdat = splt[10][::-1]
+    else:
+        rdat = splt[9]
+        qdat = splt[10]
 
-        if len(rDict[rnm][0]) and len(rDict[rnm][1]):
-            fo_1.write('@' + rnm + '/1\n')
-            fo_1.write(rDict[rnm][0][0] + '\n')
-            fo_1.write('+\n')
-            fo_1.write(rDict[rnm][0][1] + '\n')
-            fo_2.write('@' + rnm + '/2\n')
-            fo_2.write(rDict[rnm][1][0] + '\n')
-            fo_2.write('+\n')
-            fo_2.write(rDict[rnm][1][1] + '\n')
-            del rDict[rnm]
-            nWritten += 1
-            if nWritten%1000000 == 0:
-                print(nWritten, 'read pairs written', '('+str(int(time.time()-tt))+' sec)', splt[2] + ':' + splt[3])
+    if flag&1 or read_is_paired_suffix:
+        if flag&64 or first_in_pair_suffix:
+            rDict[rnm][0] = [rdat, qdat]
+        elif flag&128 or second_in_pair_suffix:
+            rDict[rnm][1] = [rdat, qdat]
+
+    if len(rDict[rnm][0]) and len(rDict[rnm][1]):
+        fo_1.write('@' + rnm + '/1\n')
+        fo_1.write(rDict[rnm][0][0] + '\n')
+        fo_1.write('+\n')
+        fo_1.write(rDict[rnm][0][1] + '\n')
+        fo_2.write('@' + rnm + '/2\n')
+        fo_2.write(rDict[rnm][1][0] + '\n')
+        fo_2.write('+\n')
+        fo_2.write(rDict[rnm][1][1] + '\n')
+        del rDict[rnm]
+        nWritten += 1
+        if nWritten%1000000 == 0:
+            print(nWritten, 'read pairs written', '('+str(int(time.time()-tt))+' sec)', splt[2] + ':' + splt[3])
 print(nWritten, 'read pairs written', '('+str(int(time.time()-tt))+' sec)')
 
 fo_2.close()

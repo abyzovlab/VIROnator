@@ -91,6 +91,10 @@ if command -v module >/dev/null 2>&1 || [ -f /usr/share/modules/init/bash ]; the
 fi
 
 echo "Start: $(date)"
+echo "=== [DISK_DIAGNOSTIC] ==="
+echo "[DISK] PWD=$(pwd) | JOBEXEC_PROCESS=${JOBEXEC_PROCESS:-unset} | JOBEXEC_OUTPUT=${JOBEXEC_OUTPUT:-unset} | TMPDIR=${TMPDIR:-unset}"
+df -h
+echo "========================="
 
 # Consolidated global variables (populated dynamically by Snakemake)
 REF_CRAM_DECODER="{ref_cram_decoder}"
@@ -346,8 +350,6 @@ if [ "${ALIGN_AND_FILTER}" = "on" ] || [ "${ALIGN_ONLY}" = "on" ]; then
         > "${TMP_DIR}/viral_reads_se.reads.gz"
 
     mkdir -p "${OUT_DIR}"
-    cp -f "${TMP_DIR}/viral_reads_se.reads_temp" "${OUT_DIR}/viral_reads_se.reads_temp" 2>/dev/null || true
-    cp -f "${TMP_DIR}/viral_reads_se.reads.gz" "${OUT_DIR}/viral_reads_se.reads.gz" 2>/dev/null || true
 
     echo "[DIAGNOSTIC] Step 1 viral_reads_se.reads_temp size: $(ls -lh "${TMP_DIR}/viral_reads_se.reads_temp" 2>/dev/null | awk '{print $5}') | lines: $(wc -l < "${TMP_DIR}/viral_reads_se.reads_temp" 2>/dev/null || echo 0)"
     echo "[DIAGNOSTIC] Step 1 viral_reads_se.reads.gz size: $(ls -lh "${TMP_DIR}/viral_reads_se.reads.gz" 2>/dev/null | awk '{print $5}') | lines: $(zcat "${TMP_DIR}/viral_reads_se.reads.gz" 2>/dev/null | wc -l || echo 0)"
@@ -363,9 +365,7 @@ if [ "${ALIGN_AND_FILTER}" = "on" ] || [ "${ALIGN_ONLY}" = "on" ]; then
     gzip -cd "${VIRAL_READS}" | paste "${TMP_DIR}/viral_reads_se.cigar" - | awk '{print ">"$2"\n"$11}' > "${TMP_DIR}/viral_reads_se.fa"
     fgrep ">" "${TMP_DIR}/viral_reads_se.fa" | cut -b2- | sed 's|/[12]$||' | sort -u > "${TMP_DIR}/viral_reads_se.ids"
 
-    # Copy intermediate outputs to OUT_DIR for persistent archiving
-    cp -f "${TMP_DIR}/viral_reads_se.cigar" "${OUT_DIR}/viral_reads_se.cigar" 2>/dev/null || true
-    cp -f "${TMP_DIR}/viral_reads_se.fa" "${OUT_DIR}/viral_reads_se.fa" 2>/dev/null || true
+    # Archive only the lightweight viral read IDs list (reads_temp, reads.gz, cigar, fa remain in TMP_DIR)
     cp -f "${TMP_DIR}/viral_reads_se.ids" "${OUT_DIR}/viral_reads_se.ids" 2>/dev/null || true
 
     if [ "${CONTAMINATION_QUANTIFICATION}" = "on" ]; then
@@ -406,14 +406,53 @@ if [ "${ALIGN_AND_FILTER}" = "on" ] || [ "${ALIGN_ONLY}" = "on" ]; then
 
     # 4. Step 3: Retrieving mates and reconstructing paired-end FASTQ
     echo "STEP 3) RETRIEVING MATES"
+    # Use full available CPU threads for CRAM decompression during Step 3 (BWA is not running)
+    STEP3_THREADS="${BWA_THREADS}"
+    if [ "${SAMTOOLS_THREADS}" -gt "${STEP3_THREADS}" ]; then
+        STEP3_THREADS="${SAMTOOLS_THREADS}"
+    fi
+
+    # Detect samtools view -N (--qname-file) support safely under pipefail
+    SAMTOOLS_VIEW_HELP=$(samtools view --help 2>&1 || true)
+    if [[ "${SAMTOOLS_VIEW_HELP}" == *"--qname-file"* ]] || [[ "${SAMTOOLS_VIEW_HELP}" == *"-N FILE"* ]]; then
+        HAS_SAMTOOLS_N=1
+        echo "[INFO] samtools view -N supported; using multi-threaded C QNAME pre-filtering (-@ ${STEP3_THREADS})."
+    else
+        HAS_SAMTOOLS_N=0
+        echo "[INFO] samtools view -N not available; using fast-path Python filtering (-@ ${STEP3_THREADS})."
+    fi
+
+    extract_mates_to_fq() {
+        local KEEP_FILE="$1"
+        local OUT_R1="$2"
+        local OUT_R2="$3"
+        local MODE_TAG="$4"
+
+        if [ ! -s "${KEEP_FILE}" ]; then
+            echo "[INFO] ${KEEP_FILE} is empty; creating empty paired FASTQs and skipping CRAM scan."
+            : > "${OUT_R1}"
+            : > "${OUT_R2}"
+            return 0
+        fi
+
+        if [ "${HAS_SAMTOOLS_N}" = "1" ]; then
+            local QNAME_FILE="${TMP_DIR}/${MODE_TAG}.qnames"
+            awk 'NF {print $1 "\n" $1 "/1\n" $1 "/2"}' "${KEEP_FILE}" > "${QNAME_FILE}"
+            samtools view -@ "${STEP3_THREADS}" -N "${QNAME_FILE}" -F 2048 -T "${REF_CRAM_DECODER}" "${INPUT_CRAM}" \
+                | "${PYTHON_BIN}" "${EXOGENE_PYTHON_DIR}/fq_to_bam_py3.py" "${KEEP_FILE}" "${OUT_R1}" "${OUT_R2}"
+            rm -f "${QNAME_FILE}"
+        else
+            samtools view -@ "${STEP3_THREADS}" -F 2048 -T "${REF_CRAM_DECODER}" "${INPUT_CRAM}" \
+                | "${PYTHON_BIN}" "${EXOGENE_PYTHON_DIR}/fq_to_bam_py3.py" "${KEEP_FILE}" "${OUT_R1}" "${OUT_R2}"
+        fi
+    }
+
     # Mode 1: Clean viral reads (plasmid/mouse subtracted)
-    samtools view -@ "${SAMTOOLS_THREADS}" -F 2048 -T "${REF_CRAM_DECODER}" "${INPUT_CRAM}" \
-        | "${PYTHON_BIN}" "${EXOGENE_PYTHON_DIR}/fq_to_bam_py3.py" "${OUT_DIR}/viral_clean.keep" "${OUT_DIR}/viral_clean_1.fq" "${OUT_DIR}/viral_clean_2.fq"
+    extract_mates_to_fq "${OUT_DIR}/viral_clean.keep" "${OUT_DIR}/viral_clean_1.fq" "${OUT_DIR}/viral_clean_2.fq" "viral_clean"
 
     # Mode 2: Raw viral reads (unsubtracted, if DUAL_MODE=on)
     if [ "${DUAL_MODE}" = "on" ]; then
-        samtools view -@ "${SAMTOOLS_THREADS}" -F 2048 -T "${REF_CRAM_DECODER}" "${INPUT_CRAM}" \
-            | "${PYTHON_BIN}" "${EXOGENE_PYTHON_DIR}/fq_to_bam_py3.py" "${OUT_DIR}/viral_raw.keep" "${OUT_DIR}/viral_raw_1.fq" "${OUT_DIR}/viral_raw_2.fq"
+        extract_mates_to_fq "${OUT_DIR}/viral_raw.keep" "${OUT_DIR}/viral_raw_1.fq" "${OUT_DIR}/viral_raw_2.fq" "viral_raw"
     fi
 
     echo "[DIAGNOSTIC] Step 3 viral_clean_1.fq size: $(ls -lh "${OUT_DIR}/viral_clean_1.fq" 2>/dev/null | awk '{print $5}') | lines: $(wc -l < "${OUT_DIR}/viral_clean_1.fq" 2>/dev/null || echo 0)"
