@@ -4,7 +4,8 @@ configfile: "config/ssc_config.yaml"
 
 include: "rules/ssc.smk"
 
-# Validate samples_list file only if batch job modules requiring samples are active
+# Validate samples_list file only if batch job modules requiring an existing samples_list are active
+# (Module 10 auto-generates its own filtered sample list from discordant_master_report)
 batch_modules_active = any([
     (config.get("kraken_profiling_submodule", "off") == "on" or config.get("kraken_module", "off") == "on"),
     config.get("human_alignment_module", "off") == "on",
@@ -12,8 +13,7 @@ batch_modules_active = any([
     config.get("viral_db_alignment", "off") == "on",
     (config.get("reporting_module", "off") == "on" and config.get("generate_report_submodule", "off") == "on"),
     config.get("coverage_module", "off") == "on",
-    config.get("refinement_module", "off") == "on",
-    config.get("discordant_module", "off") == "on"
+    config.get("refinement_module", "off") == "on"
 ])
 
 if batch_modules_active:
@@ -112,8 +112,14 @@ if config.get("refinement_module", "off") == "on":
 
 # Module 10: Discordant Reads & Viral Integration Breakpoints Module
 if config.get("discordant_module", "off") == "on":
+    _ds_disc = config.get("dataset", "DATASET")
+    _gb_disc = config.get("genome_build", config.get("build", "hg38"))
+    _disc_samples_file = str(config.get("discordant_filtered_samples_list", "config/samples_{dataset}_discordant_filtered.txt")).format(
+        dataset=_ds_disc, genome_build=_gb_disc
+    )
     targets.append("config/breakpoints_dir.created")
     targets.append("config/ssc_discordant.job")
+    targets.append(_disc_samples_file)
 
 rule all:
     input:

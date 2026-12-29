@@ -922,7 +922,11 @@ rule generate_discordant_job_file:
         script="scripts/extract_discordant_integrations.py",
         filter_script="scripts/filter_discordant_targets.py"
     output:
-        job="config/ssc_discordant.job"
+        job="config/ssc_discordant.job",
+        filtered_samples=str(config.get("discordant_filtered_samples_list", "config/samples_{dataset}_discordant_filtered.txt")).format(
+            dataset=config.get("dataset", "DATASET"),
+            genome_build=config.get("genome_build", "hg38"),
+        )
     run:
         import shutil, subprocess
         ds = config.get("dataset", "DATASET")
@@ -935,22 +939,38 @@ rule generate_discordant_job_file:
         report_strategy = str(config.get("discordant_report_strategy", "clean_flags"))
         min_viral_reads = int(config.get("discordant_min_viral_reads", 6))
         min_evenness_j = float(config.get("discordant_min_evenness_j", 0.2))
-        filtered_samples_out = str(config.get("discordant_filtered_samples_list", "config/samples_{dataset}_discordant_filtered.txt")).format(dataset=ds, genome_build=gb)
+        filtered_samples_out = output.filtered_samples
         filtered_hits_out = f"config/{ds}_discordant_target_hits.tsv"
 
         staff_scripts = os.path.join(config["output_dir"], "scripts")
         staff_metadata = os.path.join(config["output_dir"], "db_metadata")
+        bucket = config.get("output_bucket", "")
         try:
             os.makedirs(staff_scripts, exist_ok=True)
             os.makedirs(staff_metadata, exist_ok=True)
             if os.path.exists("scripts"):
                 shutil.copytree("scripts", staff_scripts, dirs_exist_ok=True)
         except Exception:
-            bucket = config.get("output_bucket")
             if bucket:
                 subprocess.run(f"gsutil -q cp -r scripts/* gs://{bucket}/scripts/ 2>/dev/null || true", shell=True)
 
-        # If merged final report TSV is present locally/mounted, auto-generate filtered sample list & sync report to staff disk/GCS
+        # If merged final report TSV is not found locally on head node, auto-fetch from GCS bucket
+        if not os.path.exists(resolved_report_path) and bucket:
+            local_cache = os.path.join("config", report_basename)
+            gcs_candidates = [
+                f"gs://{bucket}/{reports_dirname}/{report_basename}",
+                f"gs://{bucket}/{stats_dirname}/{report_basename}",
+                f"gs://{bucket}/refs/{report_basename}",
+                f"gs://{bucket}/db_metadata/{report_basename}",
+            ]
+            for gcs_uri in gcs_candidates:
+                res = subprocess.run(f"gsutil -q cp \"{gcs_uri}\" \"{local_cache}\" 2>/dev/null", shell=True)
+                if res.returncode == 0 and os.path.exists(local_cache):
+                    print(f"[INFO] Downloaded merged final report TSV from GCS: {gcs_uri} -> {local_cache}")
+                    resolved_report_path = local_cache
+                    break
+
+        # Generate filtered sample list & sync report to staff disk/GCS
         worker_report_path = os.path.join(config["output_dir"], reports_dirname, report_basename)
         if os.path.exists(resolved_report_path):
             subprocess.run(
@@ -970,7 +990,6 @@ rule generate_discordant_job_file:
                 shutil.copy2(resolved_report_path, os.path.join(staff_metadata, report_basename))
                 shutil.copy2(filtered_hits_out, os.path.join(staff_metadata, os.path.basename(filtered_hits_out)))
             except Exception:
-                bucket = config.get("output_bucket")
                 if bucket:
                     subprocess.run(f"gsutil -q cp \"{resolved_report_path}\" gs://{bucket}/db_metadata/{report_basename} 2>/dev/null || true", shell=True)
                     subprocess.run(f"gsutil -q cp \"{filtered_hits_out}\" gs://{bucket}/db_metadata/{os.path.basename(filtered_hits_out)} 2>/dev/null || true", shell=True)
@@ -979,7 +998,11 @@ rule generate_discordant_job_file:
             else:
                 worker_report_path = os.path.join(config["output_dir"], "db_metadata", report_basename)
         else:
-            print(f"[WARNING] Merged final report TSV not found locally at compile time ({resolved_report_path}). Worker job will resolve '{report_basename}' on {config['output_dir']}.")
+            raise FileNotFoundError(
+                f"Merged final report TSV '{report_basename}' was not found locally or in GCS "
+                f"(checked local work_dir, gs://{bucket}/{reports_dirname}/, gs://{bucket}/{stats_dirname}/, gs://{bucket}/refs/). "
+                f"Set 'discordant_master_report' in config/ssc_config.yaml to the exact path or filename."
+            )
 
         with open(input.template, "r") as f:
             content = f.read()
