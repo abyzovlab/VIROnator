@@ -58,10 +58,21 @@ def parse_args():
     parser.add_argument("--softclip-min-primary-mapq", type=int, default=10, help="Min MAPQ for split read primary")
     parser.add_argument("--softclip-min-sa-mapq", type=int, default=10, help="Min MAPQ for split read SA alignment")
     parser.add_argument("--softclip-min-clip-len", type=int, default=25, help="Min length of soft-clipped portion")
+
+    # Merged Final Report Filtering (run ONLY on hits passing reads >= N and J > threshold)
+    parser.add_argument("--master-report", default="", help="Path to merged final viral report TSV (or filtered target hits TSV)")
+    parser.add_argument("--report-strategy", default="clean_flags", help="Report source_file strategy filter (clean_flags, clean_filtered, clean, raw, all)")
+    parser.add_argument("--min-viral-reads", type=int, default=6, help="Minimum virus_mapped_reads (>= N) in master report (default: 6)")
+    parser.add_argument("--min-evenness-j", type=float, default=0.2, help="Minimum viral_shannon_evenness_j (> J) in master report (default: 0.2)")
     
     # Clustering thresholds
     parser.add_argument("--cluster-window", type=int, default=500, help="Rightward sliding window size in bp")
     parser.add_argument("--min-support-reads", type=int, default=2, help="Min supporting reads to output breakpoint")
+
+    # Configurable Confidence Tier Thresholds (embedded into breakpoint TSV filename)
+    parser.add_argument("--conf-high-min-split", type=int, default=1, help="Min split reads for High confidence (default: 1)")
+    parser.add_argument("--conf-high-min-total", type=int, default=3, help="Min total supporting reads for High confidence (default: 3)")
+    parser.add_argument("--conf-med-min-disc", type=int, default=3, help="Min discordant pairs (when split==0) for Medium confidence (default: 3)")
     
     # Plotting options
     parser.add_argument("--plot-integrations", default="on", choices=["on", "off"], help="Generate integration plots")
@@ -69,6 +80,133 @@ def parse_args():
     parser.add_argument("--plot-top-loci", type=int, default=5, help="Max top candidate loci to plot")
     
     return parser.parse_args()
+
+
+def _find_col_idx(header_lower, candidates):
+    for cand in candidates:
+        if cand in header_lower:
+            return header_lower.index(cand)
+    for cand in candidates:
+        for idx, col in enumerate(header_lower):
+            if cand in col:
+                return idx
+    return -1
+
+
+def _strategy_matches(source_file, strategy):
+    if not strategy or strategy.lower() == "all":
+        return True
+    s_low = strategy.strip().lower()
+    src = os.path.basename(source_file.strip()).lower() if source_file else ""
+    if not src:
+        return True
+    if s_low in ("clean_flags", "clean.flags", "flags"):
+        return "clean" in src and "flags" in src
+    if s_low in ("clean_filtered", "clean_noflags", "noflags"):
+        return "clean" in src and "flags" not in src and "filtered" in src
+    if s_low == "clean":
+        return "clean" in src
+    if s_low in ("raw_flags", "raw.flags"):
+        return "raw" in src and "flags" in src
+    if s_low in ("raw_filtered", "raw_noflags"):
+        return "raw" in src and "flags" not in src and "filtered" in src
+    if s_low == "raw":
+        return "raw" in src
+    return s_low in src
+
+
+def _norm_token(val):
+    s = str(val).strip().lower() if val is not None else ""
+    if s in ("none", "base", "0", "unknown", "na", ""):
+        return ""
+    if s.startswith("phase"):
+        return s[5:]
+    return s
+
+
+def load_passing_viruses_from_report(report_path, sample_id, phase="", project="",
+                                     min_viral_reads=6, min_evenness_j=0.2, report_strategy="clean_flags"):
+    """
+    Parses the merged final report TSV and returns a dict mapping passing
+    virus_accession -> {"reads": int, "j": float} for the target sample
+    satisfying: virus_mapped_reads >= min_viral_reads AND viral_shannon_evenness_j > min_evenness_j.
+    """
+    passing = {}
+    if not report_path or not os.path.exists(report_path):
+        return passing
+
+    target_sample = sample_id.strip().lower()
+    target_phase = _norm_token(phase)
+    target_project = _norm_token(project)
+
+    with open(report_path, "r", encoding="utf-8", errors="replace") as f:
+        header_line = ""
+        for line in f:
+            if line.strip():
+                header_line = line.rstrip("\r\n")
+                break
+        if not header_line:
+            return passing
+
+        sep = "\t" if "\t" in header_line else ","
+        header_lower = [h.strip().lower() for h in header_line.split(sep)]
+
+        idx_sample = _find_col_idx(header_lower, ["sample_id", "sample", "sample_name"])
+        idx_virus = _find_col_idx(header_lower, ["virus_accession", "accession", "virus_contig"])
+        idx_reads = _find_col_idx(header_lower, ["virus_mapped_reads", "mapped_reads", "read_count", "reads"])
+        idx_j = _find_col_idx(header_lower, ["viral_shannon_evenness_j", "shannon_evenness_j", "evenness_j"])
+        idx_phase = _find_col_idx(header_lower, ["phase"])
+        idx_project = _find_col_idx(header_lower, ["project"])
+        idx_source = _find_col_idx(header_lower, ["source_file", "cram_file", "source"])
+
+        if min(idx_sample, idx_virus, idx_reads, idx_j) < 0:
+            raise ValueError(f"Master report {report_path} is missing required columns (sample_id, virus_accession, virus_mapped_reads, viral_shannon_evenness_j).")
+
+        for line in f:
+            if not line.strip():
+                continue
+            parts = line.rstrip("\r\n").split(sep)
+            if len(parts) <= max(idx_sample, idx_virus, idx_reads, idx_j):
+                continue
+
+            row_sample = parts[idx_sample].strip().lower()
+            if row_sample != target_sample:
+                continue
+
+            if idx_phase != -1 and idx_phase < len(parts) and target_phase:
+                row_phase = _norm_token(parts[idx_phase])
+                if row_phase and row_phase != target_phase:
+                    continue
+
+            if idx_project != -1 and idx_project < len(parts) and target_project:
+                row_project = _norm_token(parts[idx_project])
+                if row_project and row_project != target_project:
+                    continue
+
+            source_file = parts[idx_source].strip() if idx_source != -1 and idx_source < len(parts) else ""
+            if not _strategy_matches(source_file, report_strategy):
+                continue
+
+            v_acc = parts[idx_virus].strip()
+            if not v_acc or v_acc.lower() in ("none", "na", "null", "."):
+                continue
+
+            try:
+                r_str = parts[idx_reads].strip()
+                j_str = parts[idx_j].strip()
+                if not r_str or not j_str or j_str.upper() in ("NA", "NAN", "NONE"):
+                    continue
+                reads_val = float(r_str)
+                j_val = float(j_str)
+            except ValueError:
+                continue
+
+            if reads_val >= float(min_viral_reads) and j_val > float(min_evenness_j):
+                prev = passing.get(v_acc)
+                if prev is None or reads_val > prev["reads"]:
+                    passing[v_acc] = {"reads": int(round(reads_val)), "j": j_val}
+
+    return passing
 
 
 def load_contig_set(filepath):
@@ -294,24 +432,26 @@ def determine_orientation_class(h_strand, v_strand):
         return "inverted"
 
 
-def calculate_confidence(n_discordant, n_split):
+def calculate_confidence(n_discordant, n_split, high_min_split=1, high_min_total=3, med_min_disc=3):
     """
-    Confidence Formula:
-    - High:   n_split >= 1 AND total_reads >= 3
-    - Medium: (n_split >= 1 AND total_reads < 3) OR (n_split == 0 AND n_discordant >= 3)
-    - Low:    n_split == 0 AND n_discordant < 3
+    Configurable Confidence Formula:
+    - High:   n_split >= high_min_split AND total_reads >= high_min_total
+    - Medium: (n_split >= high_min_split AND total_reads < high_min_total)
+              OR (n_split == 0 AND n_discordant >= med_min_disc)
+    - Low:    otherwise (e.g., n_split == 0 AND n_discordant < med_min_disc)
     """
     n_total = n_discordant + n_split
-    if n_split >= 1 and n_total >= 3:
+    if n_split >= high_min_split and n_total >= high_min_total:
         return "High"
-    elif (n_split >= 1 and n_total < 3) or (n_split == 0 and n_discordant >= 3):
+    elif (n_split >= high_min_split and n_total < high_min_total) or (n_split == 0 and n_discordant >= med_min_disc):
         return "Medium"
     else:
         return "Low"
 
 
 def extract_chimeric_reads(input_cram, reference, samtools_bin, human_set, viral_set,
-                           min_disc_mapq=20, min_sa_mapq=10, min_clip_len=25):
+                           min_disc_mapq=20, min_disc_aligned_len=35,
+                           min_primary_mapq=10, min_sa_mapq=10, min_clip_len=25):
     """
     Single-pass extraction using samtools view streaming from CRAM.
     Returns:
@@ -377,7 +517,7 @@ def extract_chimeric_reads(input_cram, reference, samtools_bin, human_set, viral
                 # Case 2: Primary Viral, SA Human
                 is_prim_viral_sa_human = (rname in viral_set and sa_rname in human_set)
 
-                if (is_prim_human_sa_viral or is_prim_viral_sa_human) and mapq >= min_sa_mapq and sa_mapq >= min_sa_mapq:
+                if (is_prim_human_sa_viral or is_prim_viral_sa_human) and mapq >= min_primary_mapq and sa_mapq >= min_sa_mapq and clip_len >= min_clip_len:
                     h_chr = rname if is_prim_human_sa_viral else sa_rname
                     h_pos = pos if is_prim_human_sa_viral else sa["pos"]
                     v_chr = sa_rname if is_prim_human_sa_viral else rname
@@ -412,18 +552,21 @@ def extract_chimeric_reads(input_cram, reference, samtools_bin, human_set, viral
             actual_rnext = rname if rnext == "=" else rnext
             is_disc = (rname in human_set and actual_rnext in viral_set) or (rname in viral_set and actual_rnext in human_set)
             if is_disc and mapq >= min_disc_mapq:
+                aln_len = get_aligned_length_from_cigar(cigar)
+                if aln_len < min_disc_aligned_len:
+                    continue
                 read_record = {
                     "qname": qname,
                     "flag": flag,
                     "rname": rname,
                     "pos": pos,
-                    "end": pos + max(1, get_aligned_length_from_cigar(cigar)) - 1,
+                    "end": pos + max(1, aln_len) - 1,
                     "mapq": mapq,
                     "strand": read_strand,
                     "rnext": actual_rnext,
                     "pnext": pnext,
                     "cigar": cigar,
-                    "aligned_len": get_aligned_length_from_cigar(cigar),
+                    "aligned_len": aln_len,
                     "sam_line": line
                 }
                 pair_buffer[qname].append(read_record)
@@ -579,7 +722,7 @@ def generate_arc_plot(cluster, out_png, sample_id):
         import matplotlib.pyplot as plt
         import matplotlib.patches as patches
 
-        fig, ax = plt.subplots(figsize=(10, 5), dpi=300)
+        fig, ax = plt.subplots(figsize=(10, 5), dpi=600)
         h_chr = cluster["human_chr"]
         v_chr = cluster["viral_chr"]
         h_start = cluster["human_min_start"]
@@ -617,12 +760,10 @@ def generate_arc_plot(cluster, out_png, sample_id):
 
         plt.tight_layout()
         out_base = os.path.splitext(out_png)[0]
-        out_tiff = out_base + ".tiff"
         out_png_file = out_base + ".png"
-        fig.savefig(out_tiff, dpi=300, bbox_inches="tight")
-        fig.savefig(out_png_file, dpi=300, bbox_inches="tight")
+        fig.savefig(out_png_file, dpi=600, bbox_inches="tight")
         plt.close(fig)
-        print(f"[SUCCESS] Saved Dual Genomic Arc Plot: {out_tiff} (300 DPI TIFF) and {out_png_file}")
+        print(f"[SUCCESS] Saved Dual Genomic Arc Plot (600 DPI PNG): {out_png_file}")
     except Exception as e:
         print(f"[WARNING] Could not generate arc plot: {e}")
 
@@ -653,6 +794,8 @@ def main():
     print(f"Input CRAM:    {input_cram}")
     print(f"Vironator Dir: {vironator_dir}")
     print(f"Breakpoints:   {breakpoints_dir}")
+    if args.master_report:
+        print(f"Master Report: {args.master_report} (strategy={args.report_strategy}, reads>={args.min_viral_reads}, J>{args.min_evenness_j})")
     print("==================================================================")
 
     # 1. Load contig sets
@@ -662,6 +805,46 @@ def main():
 
     print(f"[INFO] Loaded {len(human_set)} human contigs and {len(viral_set)} viral contigs.")
 
+    # 1B. Optional Merged Final Report Threshold Gate (reads >= N AND J > threshold)
+    passing_virus_meta = {}
+    if args.master_report:
+        if not os.path.exists(args.master_report):
+            print(f"[ERROR] Specified --master-report file not found: {args.master_report}")
+            sys.exit(1)
+        passing_virus_meta = load_passing_viruses_from_report(
+            report_path=args.master_report,
+            sample_id=sample_id,
+            phase=phase,
+            project=project,
+            min_viral_reads=args.min_viral_reads,
+            min_evenness_j=args.min_evenness_j,
+            report_strategy=args.report_strategy,
+        )
+        if not passing_virus_meta:
+            print(
+                f"[SKIP] Sample '{sample_id}' has 0 viral hits passing thresholds "
+                f"(virus_mapped_reads >= {args.min_viral_reads} AND viral_shannon_evenness_j > {args.min_evenness_j}, "
+                f"strategy='{args.report_strategy}'). Skipping CRAM extraction."
+            )
+            sys.exit(0)
+
+        # Match passing accessions against viral_set (exact or version-stripped base match)
+        matched_viral = set()
+        base_to_contig = {c.split(".")[0]: c for c in viral_set}
+        for acc, meta in list(passing_virus_meta.items()):
+            if acc in viral_set:
+                matched_viral.add(acc)
+            elif acc.split(".")[0] in base_to_contig:
+                resolved = base_to_contig[acc.split(".")[0]]
+                matched_viral.add(resolved)
+                passing_virus_meta[resolved] = meta
+            else:
+                # Retain even if not listed in viral_contigs_file
+                matched_viral.add(acc)
+
+        viral_set = matched_viral
+        print(f"[INFO] Restricted viral search strictly to {len(viral_set)} passing viral accession(s): {', '.join(sorted(viral_set))}")
+
     # 2. Extract chimeric discordant pairs and split reads
     disc_pairs, split_reads, sam_headers = extract_chimeric_reads(
         input_cram=input_cram,
@@ -670,14 +853,21 @@ def main():
         human_set=human_set,
         viral_set=viral_set,
         min_disc_mapq=args.discordant_min_mapq,
+        min_disc_aligned_len=args.discordant_min_aligned_len,
+        min_primary_mapq=args.softclip_min_primary_mapq,
         min_sa_mapq=args.softclip_min_sa_mapq,
         min_clip_len=args.softclip_min_clip_len
     )
 
-    # 3. Write individual evidence CRAM & TSV files into vironator_dir
+    # Output target directory: write all integration outputs into breakpoints_dir (e.g. {dataset}_{genome_build}_integration/<cohort>/<sample>) if provided, else vironator_dir
+    out_dir = breakpoints_dir if breakpoints_dir else vironator_dir
+    os.makedirs(out_dir, exist_ok=True)
+    conf_tag = f"highS{args.conf_high_min_split}T{args.conf_high_min_total}_medD{args.conf_med_min_disc}"
+
+    # 3. Write individual evidence CRAM & TSV files into out_dir
     # A. Discordant Pairs
-    disc_cram = os.path.join(vironator_dir, "exogeneSR_discordant_pairs.cram")
-    disc_tsv = os.path.join(vironator_dir, "exogeneSR_discordant_pairs.tsv")
+    disc_cram = os.path.join(out_dir, "exogeneSR_discordant_pairs.cram")
+    disc_tsv = os.path.join(out_dir, f"exogeneSR_discordant_pairs_{conf_tag}.tsv")
     disc_sam_lines = []
     for p in disc_pairs:
         disc_sam_lines.append(p["human_sam_line"])
@@ -694,8 +884,8 @@ def main():
     print(f"[SUCCESS] Saved discordant pairs TSV: {disc_tsv}")
 
     # B. Split / Soft-clipped reads
-    split_cram = os.path.join(vironator_dir, "exogeneSR_softclipped_split.cram")
-    split_tsv = os.path.join(vironator_dir, "exogeneSR_softclipped_split.tsv")
+    split_cram = os.path.join(out_dir, "exogeneSR_softclipped_split.cram")
+    split_tsv = os.path.join(out_dir, f"exogeneSR_softclipped_split_{conf_tag}.tsv")
     split_sam_lines = [s["sam_line"] for s in split_reads]
 
     if split_sam_lines:
@@ -729,7 +919,13 @@ def main():
         c["n_discordant"] = n_disc
         c["n_split"] = n_spl
         c["n_total"] = n_tot
-        c["confidence"] = calculate_confidence(n_disc, n_spl)
+        c["confidence"] = calculate_confidence(
+            n_disc,
+            n_spl,
+            high_min_split=args.conf_high_min_split,
+            high_min_total=args.conf_high_min_total,
+            med_min_disc=args.conf_med_min_disc,
+        )
 
         # Filter by min_support_reads
         if n_tot < args.min_support_reads:
@@ -757,6 +953,10 @@ def main():
         h_win = f"{c['human_chr']}:{c['human_min_start']}-{c['human_max_end']}"
         v_win = f"{c['viral_chr']}:{c['viral_min_start']}-{c['viral_max_end']}"
 
+        v_meta = passing_virus_meta.get(c["viral_chr"], {})
+        rep_reads = str(v_meta["reads"]) if "reads" in v_meta else "NA"
+        rep_j = f"{v_meta['j']:.6f}" if "j" in v_meta else "NA"
+
         breakpoint_records.append({
             "sample_id": sample_id,
             "phase": phase or "unknown",
@@ -766,6 +966,8 @@ def main():
             "human_breakpoint_est": h_bp_est,
             "viral_accession": c["viral_chr"],
             "viral_name_sanitized": v_name,
+            "report_viral_mapped_reads": rep_reads,
+            "report_shannon_evenness_j": rep_j,
             "viral_coord_window": v_win,
             "viral_breakpoint_est": v_bp_est,
             "orientation": c["orientation"],
@@ -784,27 +986,24 @@ def main():
     # Sort breakpoint records by total_evidence_reads descending
     breakpoint_records.sort(key=lambda x: x["total_evidence_reads"], reverse=True)
 
-    # 7. Write Breakpoint TSV Report to sample vironator_dir (and optional breakpoints_dir)
-    sample_bp_tsv = os.path.join(vironator_dir, f"{sample_id}_integration_breakpoints.tsv")
-    target_tsvs = [sample_bp_tsv]
-    if breakpoints_dir:
-        target_tsvs.append(os.path.join(breakpoints_dir, f"{sample_id}_integration_breakpoints.tsv"))
+    # 7. Write Breakpoint TSV Report into out_dir with confidence criteria encoded in filename
+    sample_bp_tsv = os.path.join(out_dir, f"{sample_id}_integration_breakpoints_{conf_tag}.tsv")
 
     header = [
         "sample_id", "phase", "project", "human_chr", "human_coord_window", "human_breakpoint_est",
-        "viral_accession", "viral_name_sanitized", "viral_coord_window", "viral_breakpoint_est",
+        "viral_accession", "viral_name_sanitized", "report_viral_mapped_reads", "report_shannon_evenness_j",
+        "viral_coord_window", "viral_breakpoint_est",
         "orientation", "discordant_read_count", "split_read_count", "total_evidence_reads",
         "confidence", "intragenic_element", "upstream_element", "upstream_distance_bp",
         "downstream_element", "downstream_distance_bp"
     ]
 
-    for out_tsv in target_tsvs:
-        with open(out_tsv, "w", encoding="utf-8") as f_bp:
-            f_bp.write("\t".join(header) + "\n")
-            for r in breakpoint_records:
-                row_vals = [str(r[k]) for k in header]
-                f_bp.write("\t".join(row_vals) + "\n")
-        print(f"[SUCCESS] Written Breakpoints TSV report: {out_tsv} ({len(breakpoint_records)} candidate loci)")
+    with open(sample_bp_tsv, "w", encoding="utf-8") as f_bp:
+        f_bp.write("\t".join(header) + "\n")
+        for r in breakpoint_records:
+            row_vals = [str(r[k]) for k in header]
+            f_bp.write("\t".join(row_vals) + "\n")
+    print(f"[SUCCESS] Written Breakpoints TSV report: {sample_bp_tsv} ({len(breakpoint_records)} candidate loci)")
 
     # 8. Generate Locus Arc Plots for Top Candidate Breakpoints
     if args.plot_integrations == "on":
@@ -812,15 +1011,8 @@ def main():
         print(f"[INFO] Generating integration plots for top {len(top_candidates)} candidate loci...")
         for rank, cand in enumerate(top_candidates, 1):
             plot_base = f"{sample_id}_locus_rank{rank}_{cand['human_chr']}_{cand['viral_accession']}_arc"
-            plot_path_sample = os.path.join(vironator_dir, plot_base + ".png")
+            plot_path_sample = os.path.join(out_dir, plot_base + ".png")
             generate_arc_plot(cand["cluster_obj"], plot_path_sample, sample_id)
-            if breakpoints_dir:
-                import shutil
-                for ext in [".tiff", ".png"]:
-                    src = os.path.join(vironator_dir, plot_base + ext)
-                    dst = os.path.join(breakpoints_dir, plot_base + ext)
-                    if os.path.exists(src):
-                        shutil.copy2(src, dst)
 
     print("\n[COMPLETED] Module 10 integration discovery finished successfully.")
 

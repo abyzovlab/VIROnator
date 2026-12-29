@@ -63,6 +63,7 @@ reports_out_dirname: "{dataset}_{genome_build}_reports"
 coverage_out_dirname: "{dataset}_{genome_build}_coverage"
 human_alignment_out_dirname: "{dataset}_{genome_build}_human_alignment"
 kraken_out_dirname: "{dataset}_{genome_build}_kraken"
+discordant_out_dirname: "{dataset}_{genome_build}_integration"
 
 # Jobexec orchestrator folder names (located in output_bucket)
 unmapped_jobexec_dirname: "jobexec_unmapped_{dataset}_{genome_build}"
@@ -71,6 +72,7 @@ reporting_jobexec_dirname: "jobexec_reporting_{dataset}_{genome_build}"
 coverage_jobexec_dirname: "jobexec_coverage_{dataset}_{genome_build}"
 human_alignment_jobexec_dirname: "jobexec_human_alignment_{dataset}_{genome_build}"
 kraken_jobexec_dirname: "jobexec_kraken_{dataset}_{genome_build}"
+discordant_jobexec_dirname: "jobexec_{dataset}_{genome_build}_integration"
 index_build_jobexec_dirname: "jobexec_index_build_{genome_build}"
 
 # Path to the sample metadata list.
@@ -605,29 +607,73 @@ bowtie2_max_multimaps: 10               # -k flag for Bowtie2 multimapping align
 # ==============================================================================
 discordant_module: "off"                 # Master switch: "on" or "off"
 discordant_script: "extract_discordant_integrations.py"
-discordant_input_strategy: "exogeneSR_viral_clean.cram" # Target unfiltered CRAM file (exogeneSR_viral_clean.cram or exogeneSR_viral_raw.cram)
-discordant_out_dirname: "{dataset}_{genome_build}_breakpoints"
-discordant_jobexec_dirname: "jobexec_discordant_{dataset}_{genome_build}"
+discordant_input_strategy: "exogeneSR_viral_clean.cram" # Target unfiltered CRAM file in vironator_out_dirname (exogeneSR_viral_clean.cram or exogeneSR_viral_raw.cram)
+discordant_clean_outdir: "on"            # "on" to wipe the sample's integration output directory clean before generating new files/reports
+
+# Header Variables Used in Module 10 (must be configured in the header above):
+# - dataset: "BSMN"                                                  # Cohort/dataset prefix (e.g. "BSMN", "SSC", "MCBiobank")
+# - genome_build: "hg38"                                             # Reference genome build (e.g. "hg38")
+# - phase: ""                                                        # Set to "" when phases are encoded in sample tokens (e.g. phaseWGS.ASD.Walsh+SAMPLE) or auto-inferred
+# - project: ""                                                      # Set to "" when projects are encoded in sample tokens or not used
+# - output_bucket: "ml-phi-staff-m277455-p-rsa-us-central1-p-a3d4"   # Staff GCS bucket hosting inputs and receiving outputs
+# - output_dir: "/mnt/disks/staff"                                   # Mount point for output_bucket
+# - vironator_out_dirname: "{dataset}_{genome_build}_vironator"      # Input directory containing exogeneSR_viral_clean.cram
+# - reports_out_dirname: "{dataset}_{genome_build}_reports"          # Directory containing the merged final master report TSV
+# - discordant_out_dirname: "{dataset}_{genome_build}_integration"   # Output folder on staff bucket (e.g. BSMN_hg38_integration)
+# - discordant_jobexec_dirname: "jobexec_{dataset}_{genome_build}_integration" # Jobexec orchestrator folder (e.g. jobexec_BSMN_hg38_integration)
+# - ref_dir: "/mnt/disks/staff/refs"                                 # Reference FASTA, contig lists, rename maps, and gene annotation BED
+# - scripts_dir: "/mnt/disks/staff/scripts"                          # Shared scripts directory
+# - machine_type / threads / memory / storage / boot_storage         # Lightweight node is sufficient (e.g. n2-standard-2 or n2-standard-4, 8-16 GB RAM, storage: 0)
+
+# Merged Final Report Input & Candidate Hit Thresholds:
+# Restricts discordant/split-read extraction strictly to samples and viral accessions
+# passing BOTH thresholds in the merged final report TSV:
+#   - virus_mapped_reads >= discordant_min_viral_reads (default: 6)
+#   - viral_shannon_evenness_j > discordant_min_evenness_j (default: 0.2)
+# Snakemake automatically writes ONLY passing sample tokens to discordant_filtered_samples_list
+# (use this filtered file as your sample list in batchRun!).
+discordant_master_report: "{dataset}_{genome_build}_master_report.tsv" # Merged final report TSV (resolved in work_dir, reports_out_dirname, stats_out_dirname, or ref_dir; or absolute path)
+discordant_report_strategy: "clean_flags"  # Filter source_file rows in master report: "clean_flags", "clean_filtered", "clean", "raw", or "all"
+discordant_min_viral_reads: 6              # Minimum virus_mapped_reads (>= 6) required to run breakpoint extraction
+discordant_min_evenness_j: 0.2             # Minimum viral_shannon_evenness_j (> 0.2) required to run breakpoint extraction
+discordant_filtered_samples_list: "config/samples_{dataset}_discordant_filtered.txt" # Auto-generated filtered sample list (e.g. config/samples_BSMN_discordant_filtered.txt)
 
 # Reference Contigs & Annotations:
 human_contigs_file: "GRCh38_full_analysis_set_plus_decoy_hla_modified.renamed.contigs.txt" # List of valid human contigs in ref_dir
 viral_contigs_file: "HumanViral_Reference_02-07-2022_modified.renamed.contigs.txt"           # List of valid viral contigs in ref_dir
 human_gene_annotation_file: "gencode.v38.annotation.genes.bed"                               # Human gene annotation BED file in ref_dir (auto-downloaded if absent)
 
-# Quality & Filtering Criteria:
-discordant_min_mapq: 20                  # Min MAPQ for both mates of discordant pairs
-discordant_min_aligned_len: 35           # Min aligned length (bp) for discordant read metrics
-softclip_min_primary_mapq: 10            # Min MAPQ for split read primary alignment
-softclip_min_sa_mapq: 10                 # Min MAPQ for split read supplementary (SA) cross-species alignment
-softclip_min_clip_len: 25                # Min length (bp) for split portion
+# Read-Level Alignment Quality & Length Criteria for Chimeric Hits:
+# - Discordant read pairs (1 mate Human, 1 mate Viral):
+#     Both mates must be primary, non-duplicate alignments with MAPQ >= discordant_min_mapq (20)
+#     AND aligned CIGAR length (M/=/X) >= discordant_min_aligned_len (35 bp).
+# - Soft-clipped / split reads (Primary Human + SA Viral OR Primary Viral + SA Human):
+#     Primary alignment must have MAPQ >= softclip_min_primary_mapq (10), cross-species SA tag
+#     must have MAPQ >= softclip_min_sa_mapq (10), AND soft-clipped length >= softclip_min_clip_len (25 bp).
+discordant_min_mapq: 20                  # Min MAPQ for both mates of discordant pairs (default: 20)
+discordant_min_aligned_len: 35           # Min aligned length in bp for discordant mates (default: 35)
+softclip_min_primary_mapq: 10            # Min MAPQ for split read primary alignment (default: 10)
+softclip_min_sa_mapq: 10                 # Min MAPQ for split read supplementary (SA) cross-species alignment (default: 10)
+softclip_min_clip_len: 25                # Min soft-clipped length in bp for split reads (default: 25)
 
 # Clustering & Breakpoint Thresholds (Rightward Sliding Window - Seed / Anchor Approach):
-integration_cluster_window: 500          # Window size in bp (extends rightward from seed read)
-integration_min_support_reads: 2         # Min total supporting reads (discordant + split) to report locus
+integration_cluster_window: 500          # Window size in bp (extends rightward from seed read on host & viral coordinates)
+integration_min_support_reads: 2         # Min total supporting reads (discordant + split) to report a candidate locus
 
-# Plotting Settings:
-plot_integration_plots: "on"             # Switch: "on" or "off" for Dual Genomic Arc / locus coverage plots
-plot_min_support_reads: 3                # Min reads threshold to trigger locus plot
+# Confidence Tier Criteria (embedded directly in breakpoint TSV filenames as _highS{split}T{total}_medD{disc}.tsv):
+#   - High   : split_reads >= confidence_high_min_split (default: 1) AND total_reads >= confidence_high_min_total (default: 3)
+#   - Medium : (split_reads >= confidence_high_min_split AND total_reads < confidence_high_min_total)
+#              OR (split_reads == 0 AND discordant_reads >= confidence_medium_min_discordant (default: 3))
+#   - Low    : split_reads == 0 AND discordant_reads < confidence_medium_min_discordant
+confidence_high_min_split: 1             # Min split reads required for High confidence (default: 1)
+confidence_high_min_total: 3             # Min total supporting reads (discordant + split) required for High confidence (default: 3)
+confidence_medium_min_discordant: 3      # Min discordant read pairs (when split_reads == 0) required for Medium confidence (default: 3)
+
+# Plotting Settings (Visuals generated per passing cluster):
+# Generates 600 DPI Dual Genomic Arc Plots (.png only) showing host vs. viral locus coordinates
+# linked by color-coded arrows for Discordant Pairs (blue) and Split Reads (green).
+plot_integration_plots: "on"             # Switch: "on" or "off" for Dual Genomic Arc locus plots
+plot_min_support_reads: 3                # Min total supporting reads threshold to trigger a locus arc plot
 plot_top_loci_count: 5                   # Maximum top candidate loci to plot per sample
 
 

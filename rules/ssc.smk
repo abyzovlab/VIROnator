@@ -496,19 +496,29 @@ rule make_taxonomy_index:
             target_ref = os.path.join(ref_dir, os.path.basename(output.tax_index))
             subprocess.run(f"cp \"{output.tax_index}\" \"{target_ref}\" 2>/dev/null || true", shell=True)
 
-def get_master_report_path(config):
+def get_master_report_path(config, override_key=None):
     ds = config.get("dataset", "DATASET")
     gb = config.get("genome_build", "hg38")
-    report_name = config.get("master_report_file", "{dataset}_{genome_build}_master_report.tsv").format(dataset=ds, genome_build=gb)
-    stats_dir_name = config.get("stats_out_dirname", f"{ds}_{gb}_stats")
+    raw_name = config.get(override_key, "") if override_key else ""
+    if not raw_name:
+        raw_name = config.get("master_report_file", "{dataset}_{genome_build}_master_report.tsv")
+    report_name = str(raw_name).format(dataset=ds, genome_build=gb)
+
+    if os.path.isabs(report_name) and os.path.exists(report_name):
+        return report_name
+
+    reports_dir_name = config.get("reports_out_dirname", f"{ds}_{gb}_reports").format(dataset=ds, genome_build=gb)
+    stats_dir_name = config.get("stats_out_dirname", f"{ds}_{gb}_stats").format(dataset=ds, genome_build=gb)
     
     # Candidate paths to check in priority order:
     # 1. Local execution work_dir ({report_name})
-    # 2. Output dir stats folder (/mnt/disks/staff/{ds}_{gb}_stats/{report_name})
-    # 3. Output dir refs folder (/mnt/disks/staff/refs/{report_name})
-    # 4. Local execution refs folder (./refs/{report_name})
+    # 2. Output dir reports folder (/mnt/disks/staff/{ds}_{gb}_reports/{report_name})
+    # 3. Output dir stats folder (/mnt/disks/staff/{ds}_{gb}_stats/{report_name})
+    # 4. Output dir refs folder (/mnt/disks/staff/refs/{report_name})
+    # 5. Local execution refs folder (./refs/{report_name})
     candidate_paths = [
         os.path.join(config.get("work_dir", "."), report_name),
+        os.path.join(config["output_dir"], reports_dir_name, report_name),
         os.path.join(config["output_dir"], stats_dir_name, report_name),
         os.path.join(config.get("ref_dir", "/mnt/disks/staff/refs"), report_name),
         os.path.join(config.get("work_dir", "."), "refs", report_name)
@@ -518,7 +528,7 @@ def get_master_report_path(config):
         if os.path.exists(p):
             return p
             
-    return os.path.join(config["output_dir"], stats_dir_name, report_name)
+    return os.path.join(config["output_dir"], reports_dir_name, report_name)
 
 rule download_ncbi_refseq:
     """
@@ -902,36 +912,87 @@ rule create_breakpoints_directory:
 
 rule generate_discordant_job_file:
     """
-    Module 10: Generates ssc_discordant.job from ssc_discordant.job.template.
+    Module 10: Filters the merged final viral report TSV using YAML thresholds
+    (discordant_min_viral_reads, discordant_min_evenness_j) to generate a filtered
+    sample list and generates ssc_discordant.job from ssc_discordant.job.template.
     """
     input:
         template="config/ssc_discordant.job.template",
         config_file="config/ssc_config.yaml",
-        script="scripts/extract_discordant_integrations.py"
+        script="scripts/extract_discordant_integrations.py",
+        filter_script="scripts/filter_discordant_targets.py"
     output:
         job="config/ssc_discordant.job"
     run:
         import shutil, subprocess
+        ds = config.get("dataset", "DATASET")
+        gb = config.get("genome_build", "hg38")
+        reports_dirname = str(config.get("reports_out_dirname", f"{ds}_{gb}_reports")).format(dataset=ds, genome_build=gb)
+        stats_dirname = str(config.get("stats_out_dirname", f"{ds}_{gb}_stats")).format(dataset=ds, genome_build=gb)
+        raw_report_name = str(config.get("discordant_master_report", config.get("master_report_file", "{dataset}_{genome_build}_master_report.tsv"))).format(dataset=ds, genome_build=gb)
+        report_basename = os.path.basename(raw_report_name)
+        resolved_report_path = get_master_report_path(config, override_key="discordant_master_report")
+        report_strategy = str(config.get("discordant_report_strategy", "clean_flags"))
+        min_viral_reads = int(config.get("discordant_min_viral_reads", 6))
+        min_evenness_j = float(config.get("discordant_min_evenness_j", 0.2))
+        filtered_samples_out = str(config.get("discordant_filtered_samples_list", "config/samples_{dataset}_discordant_filtered.txt")).format(dataset=ds, genome_build=gb)
+        filtered_hits_out = f"config/{ds}_discordant_target_hits.tsv"
+
         staff_scripts = os.path.join(config["output_dir"], "scripts")
+        staff_metadata = os.path.join(config["output_dir"], "db_metadata")
         try:
             os.makedirs(staff_scripts, exist_ok=True)
+            os.makedirs(staff_metadata, exist_ok=True)
             if os.path.exists("scripts"):
                 shutil.copytree("scripts", staff_scripts, dirs_exist_ok=True)
         except Exception:
             bucket = config.get("output_bucket")
             if bucket:
-                subprocess.run(f"gsutil -q cp -r scripts/* gs://{bucket}/scripts/ 2>/dev/null", shell=True)
+                subprocess.run(f"gsutil -q cp -r scripts/* gs://{bucket}/scripts/ 2>/dev/null || true", shell=True)
+
+        # If merged final report TSV is present locally/mounted, auto-generate filtered sample list & sync report to staff disk/GCS
+        worker_report_path = os.path.join(config["output_dir"], reports_dirname, report_basename)
+        if os.path.exists(resolved_report_path):
+            subprocess.run(
+                [
+                    "python3", input.filter_script,
+                    "--master-report", resolved_report_path,
+                    "--report-strategy", report_strategy,
+                    "--min-viral-reads", str(min_viral_reads),
+                    "--min-evenness-j", str(min_evenness_j),
+                    "--out-samples", filtered_samples_out,
+                    "--out-hits", filtered_hits_out,
+                ],
+                check=True,
+            )
+            # Ensure worker nodes can access the merged report via /mnt/disks/staff/db_metadata/
+            try:
+                shutil.copy2(resolved_report_path, os.path.join(staff_metadata, report_basename))
+                shutil.copy2(filtered_hits_out, os.path.join(staff_metadata, os.path.basename(filtered_hits_out)))
+            except Exception:
+                bucket = config.get("output_bucket")
+                if bucket:
+                    subprocess.run(f"gsutil -q cp \"{resolved_report_path}\" gs://{bucket}/db_metadata/{report_basename} 2>/dev/null || true", shell=True)
+                    subprocess.run(f"gsutil -q cp \"{filtered_hits_out}\" gs://{bucket}/db_metadata/{os.path.basename(filtered_hits_out)} 2>/dev/null || true", shell=True)
+            if resolved_report_path.startswith(config["output_dir"]):
+                worker_report_path = resolved_report_path
+            else:
+                worker_report_path = os.path.join(config["output_dir"], "db_metadata", report_basename)
+        else:
+            print(f"[WARNING] Merged final report TSV not found locally at compile time ({resolved_report_path}). Worker job will resolve '{report_basename}' on {config['output_dir']}.")
 
         with open(input.template, "r") as f:
             content = f.read()
 
         formatted_content = (
-            content.replace("{dataset}", str(config.get("dataset", "DATASET")))
+            content.replace("{dataset}", str(ds))
             .replace("{phase}", str(config["phase"]))
             .replace("{project}", str(config["project"]))
             .replace("{output_bucket}", str(config["output_bucket"]))
             .replace("{output_dir}", str(config["output_dir"]))
-            .replace("{ref_combined_path}", os.path.join(config["ref_dir"], config.get("ref_combined_default", "combined_GRCh38_full_analysis_set_plus_decoy_hla_no_ebv_modified_HumanViral_Reference_02-07-2022_modified_SnapGene_modified_mm39_modified.fa")))
+            .replace("{ref_human_no_ebv}", os.path.join(config["ref_dir"], config["ref_human_no_ebv"]))
+            .replace("{ref_vir_cont}", os.path.join(config["ref_dir"], config.get("ref_vir_cont", config.get("ref_viral", "HumanViral_Reference_02-07-2022_SnapGene_plasmids_modified_mm39_ms_modified.fa"))))
+            .replace("{combined_refs_dir_path}", os.path.normpath(os.path.join(config["ref_dir"], config.get("combined_refs_dir", ""))))
             .replace("{human_contigs_path}", os.path.join(config["ref_dir"], config.get("human_contigs_file", "GRCh38_full_analysis_set_plus_decoy_hla_modified.renamed.contigs.txt")))
             .replace("{viral_contigs_path}", os.path.join(config["ref_dir"], config.get("viral_contigs_file", "HumanViral_Reference_02-07-2022_modified.renamed.contigs.txt")))
             .replace("{viral_rename_map_path}", os.path.join(config["ref_dir"], config.get("viral_rename_map_file", f"{config.get('db_name', 'HumanViral_Reference_02-07-2022')}_map.tsv")))
@@ -940,10 +1001,18 @@ rule generate_discordant_job_file:
             .replace("{samtools_bin}", str(config.get("samtools_bin", "samtools")))
             .replace("{discordant_script_path}", os.path.join(config["scripts_dir"], config.get("discordant_script", "extract_discordant_integrations.py")))
             .replace("{discordant_input_strategy}", str(config.get("discordant_input_strategy", "exogeneSR_viral_clean.cram")))
+            .replace("{discordant_master_report_name}", report_basename)
+            .replace("{discordant_master_report_path}", worker_report_path)
+            .replace("{discordant_report_strategy}", report_strategy)
+            .replace("{discordant_min_viral_reads}", str(min_viral_reads))
+            .replace("{discordant_min_evenness_j}", str(min_evenness_j))
             .replace("{vironator_out_dirname}", str(config["vironator_out_dirname"]))
-            .replace("{breakpoints_out_dirname}", str(config.get("discordant_out_dirname", f"{config.get('dataset', 'DATASET')}_{config.get('genome_build', 'hg38')}_breakpoints")))
+            .replace("{reports_out_dirname}", reports_dirname)
+            .replace("{stats_out_dirname}", stats_dirname)
+            .replace("{breakpoints_out_dirname}", str(config.get("discordant_out_dirname", f"{ds}_{gb}_integration")).format(dataset=ds, genome_build=gb))
             .replace("{vironator_jobexec_dirname}", str(config["vironator_jobexec_dirname"]))
-            .replace("{discordant_jobexec_dirname}", str(config.get("discordant_jobexec_dirname", "jobexec_discordant")))
+            .replace("{discordant_jobexec_dirname}", str(config.get("discordant_jobexec_dirname", f"jobexec_{ds}_{gb}_integration")).format(dataset=ds, genome_build=gb))
+            .replace("{discordant_clean_outdir}", str(config.get("discordant_clean_outdir", "on")))
             .replace("{machine_type}", str(config.get("machine_type", "n2-standard-16")))
             .replace("{discordant_min_mapq}", str(config.get("discordant_min_mapq", 20)))
             .replace("{discordant_min_aligned_len}", str(config.get("discordant_min_aligned_len", 35)))
@@ -952,6 +1021,9 @@ rule generate_discordant_job_file:
             .replace("{softclip_min_clip_len}", str(config.get("softclip_min_clip_len", 25)))
             .replace("{integration_cluster_window}", str(config.get("integration_cluster_window", 500)))
             .replace("{integration_min_support_reads}", str(config.get("integration_min_support_reads", 2)))
+            .replace("{confidence_high_min_split}", str(config.get("confidence_high_min_split", 1)))
+            .replace("{confidence_high_min_total}", str(config.get("confidence_high_min_total", 3)))
+            .replace("{confidence_medium_min_discordant}", str(config.get("confidence_medium_min_discordant", 3)))
             .replace("{plot_integration_plots}", str(config.get("plot_integration_plots", "on")))
             .replace("{plot_min_support_reads}", str(config.get("plot_min_support_reads", 3)))
             .replace("{plot_top_loci_count}", str(config.get("plot_top_loci_count", 5)))
@@ -971,8 +1043,11 @@ rule merge_breakpoint_reports:
         master_report="cohort_breakpoints_master.tsv"
     run:
         import subprocess
-        vironator_dir = os.path.join(config["output_dir"], config.get("vironator_out_dirname", f"{config.get('dataset', 'DATASET')}_{config.get('genome_build', 'hg38')}_vironator"))
-        cmd = f"python3 {input.script} --vironator-dir \"{vironator_dir}\" --out-file \"{output.master_report}\""
+        ds = config.get("dataset", "DATASET")
+        gb = config.get("genome_build", "hg38")
+        integration_dirname = str(config.get("discordant_out_dirname", f"{ds}_{gb}_integration")).format(dataset=ds, genome_build=gb)
+        integration_dir = os.path.join(config["output_dir"], integration_dirname)
+        cmd = f"python3 {input.script} --integration-dir \"{integration_dir}\" --out-file \"{output.master_report}\""
         subprocess.run(cmd, shell=True, check=True)
 
 rule generate_human_alignment_job_file:

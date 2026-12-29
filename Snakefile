@@ -112,6 +112,7 @@ if config.get("refinement_module", "off") == "on":
 
 # Module 10: Discordant Reads & Viral Integration Breakpoints Module
 if config.get("discordant_module", "off") == "on":
+    targets.append("config/breakpoints_dir.created")
     targets.append("config/ssc_discordant.job")
 
 rule all:

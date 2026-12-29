@@ -66,11 +66,45 @@ if [ ! -x "${SAMTOOLS_BIN}" ] && ! command -v "${SAMTOOLS_BIN}" >/dev/null 2>&1;
     fi
 fi
 
-COMBINED_REF="{ref_combined_path}"
+REF_HUMAN_NO_EBV="{ref_human_no_ebv}"
+REF_VIR_CONT="{ref_vir_cont}"
+COMBINED_REFS_DIR="{combined_refs_dir_path}"
+
+# Dynamic calculation of COMBINED_REF (matches alignment & reporting modules)
+BASENAME_HUMAN=$(basename "${REF_HUMAN_NO_EBV}")
+BASENAME_HUMAN_NOEXT=$(printf '%s' "${BASENAME_HUMAN}" | sed -e 's/\.fa$//' -e 's/\.renamed$//')
+BASENAME_VIR_CONT=$(basename "${REF_VIR_CONT}")
+BASENAME_VIR_CONT_NOEXT=$(printf '%s' "${BASENAME_VIR_CONT}" | sed -e 's/\.fa$//' -e 's/\.renamed$//')
+COMBINED_BASENAME="combined_${BASENAME_HUMAN_NOEXT}_${BASENAME_VIR_CONT_NOEXT}.fa"
+COMBINED_REF="${COMBINED_REFS_DIR}/${COMBINED_BASENAME}"
+
 HUMAN_CONTIGS="{human_contigs_path}"
 VIRAL_CONTIGS="{viral_contigs_path}"
 RENAME_MAP="{viral_rename_map_path}"
 GENE_ANNOTATION="{human_gene_annotation_path}"
+
+# Merged Final Report TSV & Filtering Thresholds
+MASTER_REPORT_NAME="{discordant_master_report_name}"
+MASTER_REPORT_CANDIDATE="{discordant_master_report_path}"
+MASTER_REPORT=""
+for CAND in \
+    "${MASTER_REPORT_CANDIDATE}" \
+    "{output_dir}/{reports_out_dirname}/${MASTER_REPORT_NAME}" \
+    "{output_dir}/{stats_out_dirname}/${MASTER_REPORT_NAME}" \
+    "{output_dir}/refs/${MASTER_REPORT_NAME}" \
+    "{output_dir}/db_metadata/${MASTER_REPORT_NAME}"; do
+    if [ -n "${CAND}" ] && [ -f "${CAND}" ]; then
+        MASTER_REPORT="${CAND}"
+        break
+    fi
+done
+
+if [ -z "${MASTER_REPORT}" ]; then
+    echo "[ERROR] Merged final report TSV '${MASTER_REPORT_NAME}' not found on mounted staff disk."
+    echo "Checked: ${MASTER_REPORT_CANDIDATE}, {output_dir}/{reports_out_dirname}/, {output_dir}/{stats_out_dirname}/, {output_dir}/refs/, {output_dir}/db_metadata/"
+    exit 1
+fi
+echo "[INFO] Using merged final report TSV: ${MASTER_REPORT}"
 
 DISCORDANT_SCRIPT="{discordant_script_path}"
 STRATEGY="{discordant_input_strategy}"
@@ -113,25 +147,54 @@ else
     PROJECT_SUBDIR="${PROJECT}"
 fi
 
+VIRONATOR_BASE="{output_dir}/{vironator_out_dirname}"
 if [ -n "${PHASE_SUBDIR}" ] && [ -n "${PROJECT_SUBDIR}" ]; then
-    VIRONATOR_DIR="{output_dir}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}"
+    VIRONATOR_DIR="${VIRONATOR_BASE}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}"
 elif [ -n "${PHASE_SUBDIR}" ]; then
-    VIRONATOR_DIR="{output_dir}/{vironator_out_dirname}/${PHASE_SUBDIR}/${SAMPLE}"
+    VIRONATOR_DIR="${VIRONATOR_BASE}/${PHASE_SUBDIR}/${SAMPLE}"
 elif [ -n "${PROJECT_SUBDIR}" ]; then
-    VIRONATOR_DIR="{output_dir}/{vironator_out_dirname}/${PROJECT_SUBDIR}/${SAMPLE}"
+    VIRONATOR_DIR="${VIRONATOR_BASE}/${PROJECT_SUBDIR}/${SAMPLE}"
 else
-    VIRONATOR_DIR="{output_dir}/{vironator_out_dirname}/${SAMPLE}"
+    VIRONATOR_DIR="${VIRONATOR_BASE}/${SAMPLE}"
+fi
+
+# Smart fallback lookup if exact VIRONATOR_DIR is missing (strict exact sample folder match)
+if [ ! -d "${VIRONATOR_DIR}" ]; then
+    FOUND_SAMPLE_DIR=$(find "${VIRONATOR_BASE}" -mindepth 1 -maxdepth 3 -type d -name "${SAMPLE}" 2>/dev/null | awk -v tgt="${SAMPLE}" '{
+        n = split($0, a, "/");
+        if (a[n] == tgt) { print $0; exit }
+    }')
+    if [ -n "${FOUND_SAMPLE_DIR}" ] && [ -d "${FOUND_SAMPLE_DIR}" ]; then
+        echo "[DIAGNOSTIC] Exact VIRONATOR_DIR not found (${VIRONATOR_DIR}), found strictly matched directory via lookup: ${FOUND_SAMPLE_DIR}"
+        VIRONATOR_DIR="${FOUND_SAMPLE_DIR}"
+    fi
 fi
 
 mkdir -p "${VIRONATOR_DIR}"
+
+# Compute relative cohort path under VIRONATOR_BASE and mirror into integration output folder ({breakpoints_out_dirname})
+REL_VIRONATOR_PATH="${VIRONATOR_DIR#${VIRONATOR_BASE}}"
+REL_VIRONATOR_PATH="${REL_VIRONATOR_PATH#/}"
+INTEGRATION_BASE="{output_dir}/{breakpoints_out_dirname}"
+INTEGRATION_DIR="${INTEGRATION_BASE}/${REL_VIRONATOR_PATH}"
+
+CLEAN_OUTDIR="{discordant_clean_outdir}"
+if [ "${CLEAN_OUTDIR}" = "on" ] && [ -d "${INTEGRATION_DIR}" ]; then
+    echo "[CLEANUP] Purging previous integration files and reports from ${INTEGRATION_DIR}..."
+    find "${INTEGRATION_DIR}" -mindepth 1 -delete 2>/dev/null || rm -rf "${INTEGRATION_DIR:?}"/*
+fi
+mkdir -p "${INTEGRATION_DIR}"
+
+echo "INPUT VIRONATOR DIR : ${VIRONATOR_DIR}"
+echo "OUTPUT INTEGRATION  : ${INTEGRATION_DIR}"
 
 INPUT_CRAM="${VIRONATOR_DIR}/${STRATEGY}"
 
 if [ ! -f "${INPUT_CRAM}" ]; then
     echo "[WARNING] Input strategy CRAM not found locally: ${INPUT_CRAM}"
     if [ -n "{output_bucket}" ]; then
-        echo "[INFO] Attempting download from GCS: gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/${STRATEGY} ..."
-        gsutil -q cp "gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/${STRATEGY}*" "${VIRONATOR_DIR}/" 2>/dev/null || true
+        echo "[INFO] Attempting download from GCS: gs://{output_bucket}/{vironator_out_dirname}/${REL_VIRONATOR_PATH}/${STRATEGY} ..."
+        gsutil -q cp "gs://{output_bucket}/{vironator_out_dirname}/${REL_VIRONATOR_PATH}/${STRATEGY}*" "${VIRONATOR_DIR}/" 2>/dev/null || true
     fi
 fi
 
@@ -141,6 +204,7 @@ if [ ! -f "${INPUT_CRAM}" ]; then
 fi
 
 # Execute Module 10 Extraction, Rightward Sliding Window Clustering & Annotation
+# Strictly gated by merged final report thresholds (virus_mapped_reads >= N AND viral_shannon_evenness_j > J)
 ${PYTHON_BIN} ${DISCORDANT_SCRIPT} \
     --sample-id "${SAMPLE}" \
     --phase "${PHASE}" \
@@ -152,7 +216,12 @@ ${PYTHON_BIN} ${DISCORDANT_SCRIPT} \
     --gene-annotation "${GENE_ANNOTATION}" \
     --rename-map "${RENAME_MAP}" \
     --vironator-dir "${VIRONATOR_DIR}" \
+    --breakpoints-dir "${INTEGRATION_DIR}" \
     --samtools-bin "${SAMTOOLS_BIN}" \
+    --master-report "${MASTER_REPORT}" \
+    --report-strategy "{discordant_report_strategy}" \
+    --min-viral-reads {discordant_min_viral_reads} \
+    --min-evenness-j {discordant_min_evenness_j} \
     --discordant-min-mapq {discordant_min_mapq} \
     --discordant-min-aligned-len {discordant_min_aligned_len} \
     --softclip-min-primary-mapq {softclip_min_primary_mapq} \
@@ -160,17 +229,14 @@ ${PYTHON_BIN} ${DISCORDANT_SCRIPT} \
     --softclip-min-clip-len {softclip_min_clip_len} \
     --cluster-window {integration_cluster_window} \
     --min-support-reads {integration_min_support_reads} \
+    --conf-high-min-split {confidence_high_min_split} \
+    --conf-high-min-total {confidence_high_min_total} \
+    --conf-med-min-disc {confidence_medium_min_discordant} \
     --plot-integrations "{plot_integration_plots}" \
     --plot-min-reads {plot_min_support_reads} \
     --plot-top-loci {plot_top_loci_count}
 
-# Sync generated outputs back to GCS bucket
-if [ -n "{output_bucket}" ]; then
-    echo "[INFO] Syncing discordant CRAMs and breakpoints to GCS bucket..."
-    gsutil -q cp "${VIRONATOR_DIR}/exogeneSR_discordant_pairs.*" "gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/" 2>/dev/null || true
-    gsutil -q cp "${VIRONATOR_DIR}/exogeneSR_softclipped_split.*" "gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/" 2>/dev/null || true
-    gsutil -q cp "${VIRONATOR_DIR}/${SAMPLE}_integration_breakpoints.tsv" "gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/" 2>/dev/null || true
-    gsutil -q cp "${VIRONATOR_DIR}/*_arc.*" "gs://{output_bucket}/{vironator_out_dirname}/${PHASE_SUBDIR}/${PROJECT_SUBDIR}/${SAMPLE}/" 2>/dev/null || true
-fi
+echo "=== FINAL INTEGRATION OUTPUTS ==="
+ls -lh "${INTEGRATION_DIR}" 2>/dev/null || true
 
 echo "End: $(date)"

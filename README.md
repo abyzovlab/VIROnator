@@ -244,15 +244,17 @@ snakemake cohort_refinement_master.tsv --cores 1
 
 #### Module 10: Discordant Reads & Viral Integration Breakpoints Module (`ssc_discordant.job`)
 ```bash
-# 1. Compile discordant jobexec cluster files:
-snakemake config/ssc_discordant.job --cores 1
+# 1. Compile discordant jobexec cluster files, initialize GCS folder (<DATASET>_<BUILD>_integration),
+#    and auto-generate the filtered sample list from the merged final master report TSV
+#    (keeps ONLY samples/viruses passing reads >= 6 AND J > 0.2):
+snakemake --cores 1
 
-# 2. Submit parallel batch run across samples:
-jobexec batch config/batch_jobexec_resources.config config/ssc_discordant.job samples_list.txt
-# Or with module-specific config:
-jobexec batch config/batch_jobexec_discordant.config config/ssc_discordant.job samples_list.txt
+# 2. Submit parallel batch run using ONLY the auto-generated filtered sample list:
+batchRun -multibatch config/samples_<DATASET>_discordant_filtered.txt -config config/batch_jobexec_discordant.config -non-spot config/ssc_discordant.job -investigator <INVESTIGATOR_TAG> -pau <PAU_CODE>
+# Example for BSMN:
+batchRun -multibatch config/samples_BSMN_discordant_filtered.txt -config config/batch_jobexec_discordant.config -non-spot config/ssc_discordant.job -investigator MDJ -pau 0
 
-# 3. Consolidate all per-sample reports into master cohort report (run on head node after cluster jobs finish):
+# 3. Consolidate all per-sample reports from <DATASET>_<BUILD>_integration into master cohort report:
 snakemake cohort_breakpoints_master.tsv --cores 1
 ```
 
@@ -343,25 +345,50 @@ Re-aligns candidate viral reads against complete RefSeq viral genomes for detect
 11. `Classification_Status` — Call status (`CONFIRMED_UNIQUE` or `SPECIES_COLLAPSED`)
 
 ### 10. Discordant Reads & Viral Integration Breakpoints Module (`discordant_module`)
-Extracts chimeric discordant read pairs and split reads from unfiltered alignment CRAM files (`exogeneSR_viral_clean.cram` or `exogeneSR_viral_raw.cram`), discovers host-viral genomic integration sites using a rightward sliding window clustering algorithm (Seed / Anchor approach), estimates single-nucleotide or interval integration boundaries, assesses call confidence, annotates nearest human genomic genes (GENCODE), and generates dual genomic arc visualizations.
+Extracts chimeric discordant read pairs and split reads from unfiltered alignment CRAM files (`exogeneSR_viral_clean.cram` or `exogeneSR_viral_raw.cram`) **strictly for samples and viral accessions passing merged-report thresholds** (`virus_mapped_reads >= 6` and `viral_shannon_evenness_j > 0.2`), discovers host-viral genomic integration sites using a rightward sliding window clustering algorithm (Seed / Anchor approach), estimates single-nucleotide or interval integration boundaries, assesses configurable call confidence tiers, annotates nearest human genomic genes (GENCODE v38), and generates 300 DPI Dual Genomic Arc visualizations.
 
-1. Configure Module 10 in `config/ssc_config.yaml`:
+1. Configure the header folder names and Module 10 settings in `config/ssc_config.yaml`:
    ```yaml
+   # Header folder definitions:
+   discordant_out_dirname: "{dataset}_{genome_build}_integration"          # e.g. BSMN_hg38_integration
+   discordant_jobexec_dirname: "jobexec_{dataset}_{genome_build}_integration" # e.g. jobexec_BSMN_hg38_integration
+
+   # Module 10 switches & thresholds:
    discordant_module: "on"
    discordant_input_strategy: "exogeneSR_viral_clean.cram"
+   discordant_clean_outdir: "on"                # Wipes sample integration folder clean before fresh run
+   discordant_master_report: "{dataset}_{genome_build}_master_report.tsv"
+   discordant_report_strategy: "clean_flags"    # clean_flags, clean_filtered, clean, raw, or all
+   discordant_min_viral_reads: 6                # Requires virus_mapped_reads >= 6
+   discordant_min_evenness_j: 0.2               # Requires viral_shannon_evenness_j > 0.2
+   discordant_filtered_samples_list: "config/samples_{dataset}_discordant_filtered.txt"
+
+   # Read-level alignment thresholds:
+   discordant_min_mapq: 20
+   discordant_min_aligned_len: 35
+   softclip_min_primary_mapq: 10
+   softclip_min_sa_mapq: 10
+   softclip_min_clip_len: 25
+
+   # Clustering & configurable confidence tiers (embedded in output TSV filenames):
    integration_cluster_window: 500
    integration_min_support_reads: 2
+   confidence_high_min_split: 1
+   confidence_high_min_total: 3
+   confidence_medium_min_discordant: 3
+
+   # Visuals (600 DPI Dual Genomic Arc PNG plots):
    plot_integration_plots: "on"
    plot_min_support_reads: 3
    plot_top_loci_count: 5
    ```
-2. Compile job and resource config files:
+2. Compile job/config files, initialize `gs://<output_bucket>/<dataset>_<genome_build>_integration/`, and auto-generate `config/samples_<DATASET>_discordant_filtered.txt`:
    ```bash
-   snakemake config/ssc_discordant.job --cores 1
+   snakemake --cores 1
    ```
-3. Submit parallel batch run across cohort samples:
+3. Submit parallel batch run using the auto-generated filtered sample list:
    ```bash
-   jobexec batch config/batch_jobexec_resources.config config/ssc_discordant.job samples_list.txt
+   batchRun -multibatch config/samples_BSMN_discordant_filtered.txt -config config/batch_jobexec_discordant.config -non-spot config/ssc_discordant.job -investigator MDJ -pau 0
    ```
 4. Consolidate cohort output into master report (run on head node after cluster jobs finish):
    ```bash
@@ -369,61 +396,62 @@ Extracts chimeric discordant read pairs and split reads from unfiltered alignmen
    ```
 
 #### Algorithmic Workflow & Methodology:
-1. **Extraction of Discordant Pairs & Split Reads**:
-   - Inspects the unfiltered CRAM file where inter-chromosomal chimeric pairs and soft-clipped reads are retained.
-   - **Discordant Pairs**: Exactly one mate aligns to a human chromosome (`chr1`-`chr22`, `chrX`, `chrY`, `chrM`) and one mate aligns to a viral contig with `MAPQ >= 20` (unmapped, secondary, supplementary, and duplicate reads excluded).
-   - **Split / Soft-Clipped Reads**: Primary alignment on human or viral contig with `MAPQ >= 10`, soft-clipped by $\ge 25$ bp, containing a cross-species supplementary alignment (`SA` tag) with `MAPQ >= 10`.
-2. **Rightward Sliding Window Clustering (Seed / Anchor Approach)**:
-   - Discordant pairs are sorted by human coordinate and grouped strictly by:
-     - `(human_chr, viral_accession, structural_orientation)`
-   - **Structural Orientation Classes**:
-     - **Colinear**: $(+, -)$ and $(-, +)$ read pairs (opposite strands).
-     - **Inverted**: $(+, +)$ and $(-,-)$ read pairs (same strands).
-   - The first discordant pair in an orientation group is designated as the cluster **seed / anchor**.
-   - As subsequent candidate pairs are scanned, the human window extends rightward from the anchor boundary (`human_max_end + window_size`, default 500 bp), while requiring the viral distance between reads to be $\le window\_size$. Split reads matching the genomic interval are merged into the cluster.
-3. **Breakpoint Estimation**:
-   - **Single-Nucleotide Precision ($N_{split} \ge 1$)**: When split reads are present, the exact junction point is calculated directly from the read coordinate where sequence transitions from human to viral genome.
-   - **Interval Estimation ($N_{split} = 0$)**: When supported only by discordant pairs, the breakpoint is estimated from the median human coordinate and median viral coordinate of supporting reads.
-4. **Call Confidence Rating**:
-   - **High Confidence**: Supported by $\ge 1$ split read AND $\ge 3$ total supporting reads ($N_{split} \ge 1$ and $N_{total} \ge 3$).
-   - **Medium Confidence**: ($N_{split} \ge 1$ and $N_{total} < 3$) OR ($N_{split} = 0$ and $N_{discordant} \ge 3$).
-   - **Low Confidence**: $N_{split} = 0$ and $N_{discordant} < 3$.
-5. **Human Gene Annotation**:
-   - Automatically utilizes GENCODE v38 gene models (downloaded to `/mnt/disks/staff/refs/` if absent).
-   - Identifies if the breakpoint falls within an intragenic element (gene name, biotype, strand) or is intergenic, recording the nearest upstream (`-X bp`) and downstream (`+Y bp`) genes.
+1. **Merged Master Report Gating**:
+   - Filters `discordant_master_report` strictly to hits matching `discordant_report_strategy` with `virus_mapped_reads >= discordant_min_viral_reads` (default `6`) AND `viral_shannon_evenness_j > discordant_min_evenness_j` (default `0.2`).
+   - At compile time, `scripts/filter_discordant_targets.py` outputs `config/samples_<DATASET>_discordant_filtered.txt` containing only passing samples.
+   - At runtime on worker nodes, `scripts/extract_discordant_integrations.py` restricts viral extraction strictly to the passing viral accession(s) for that sample and skips any sample with 0 passing hits.
+2. **Extraction of Discordant Pairs & Split Reads**:
+   - Inspects the unfiltered CRAM file (`exogeneSR_viral_clean.cram`) where inter-chromosomal chimeric pairs and soft-clipped reads are retained.
+   - **Discordant Pairs**: One mate aligns to a human chromosome and one mate aligns to a passing viral contig, both primary/non-duplicate with `MAPQ >= 20` and aligned CIGAR length $\ge 35$ bp.
+   - **Split / Soft-Clipped Reads**: Primary alignment on human or passing viral contig with `MAPQ >= 10`, soft-clipped by $\ge 25$ bp, containing a cross-species supplementary alignment (`SA` tag) with `MAPQ >= 10`.
+3. **Rightward Sliding Window Clustering (Seed / Anchor Approach)**:
+   - Discordant pairs and split reads are sorted by human coordinate and grouped strictly by `(human_chr, viral_accession, structural_orientation)` (`colinear`: $(+,-)/(-,+)$; `inverted`: $(+,+)/(-,-)$).
+   - Extends rightward from the cluster anchor boundary (`human_max_end + window_size`, default 500 bp) while requiring viral distance $\le$ `window_size`.
+4. **Breakpoint Estimation & Configurable Call Confidence Rating**:
+   - **Single-Nucleotide Precision ($N_{split} \ge 1$)**: Exact mode coordinate of split-read junctions.
+   - **Interval Estimation ($N_{split} = 0$)**: Midpoint of the supporting discordant cluster window.
+   - **Confidence Tiers** (parameterized via `confidence_high_min_split`, `confidence_high_min_total`, `confidence_medium_min_discordant` and encoded in TSV filenames as `_highS{split}T{total}_medD{disc}.tsv`):
+     - **High Confidence**: $N_{split} \ge 1$ AND $N_{total} \ge 3$ (defaults).
+     - **Medium Confidence**: ($N_{split} \ge 1$ AND $N_{total} < 3$) OR ($N_{split} = 0$ AND $N_{discordant} \ge 3$).
+     - **Low Confidence**: $N_{split} = 0$ AND $N_{discordant} < 3$.
+5. **Human Gene Annotation & Visuals**:
+   - Annotates breakpoints against GENCODE v38 (`gencode.v38.annotation.genes.bed`), reporting overlapping intragenic gene(s) or nearest upstream (`-X bp`) and downstream (`+Y bp`) genes.
+   - Generates 600 DPI Dual Genomic Arc Plots (`.png` only) for top candidate loci showing host vs. viral tracks linked by Discordant Pairs (blue) and Split Reads (green).
 
 #### Output Files & Locations:
-- **Per-Sample Directory**: `gs://<output_bucket>/<vironator_out_dirname>/[phase]/[project]/<sample>/`
+- **Per-Sample Directory**: `gs://<output_bucket>/<dataset>_<genome_build>_integration/[phase]/[project]/<sample>/` (wiped clean before each fresh run when `discordant_clean_outdir: "on"`)
   - `exogeneSR_discordant_pairs.cram` & `.crai`: Filtered discordant pairs CRAM.
-  - `exogeneSR_discordant_pairs.tsv`: Table of extracted discordant read pairs.
+  - `exogeneSR_discordant_pairs_highS<S>T<T>_medD<D>.tsv`: Table of extracted discordant read pairs.
   - `exogeneSR_softclipped_split.cram` & `.crai`: Filtered split reads CRAM.
-  - `exogeneSR_softclipped_split.tsv`: Table of extracted split/soft-clipped reads.
-  - `<sample>_integration_breakpoints.tsv`: Locus-level summary of integration breakpoints.
-  - `<sample>_locus_rank<N>_<chr>_<virus>_arc.tiff` (300 DPI publication TIFF) & `.png`: Dual genomic arc and coverage locus plot (for loci with $\ge 3$ supporting reads).
+  - `exogeneSR_softclipped_split_highS<S>T<T>_medD<D>.tsv`: Table of extracted split/soft-clipped reads.
+  - `<sample>_integration_breakpoints_highS<S>T<T>_medD<D>.tsv`: Locus-level summary of integration breakpoints (e.g. `<sample>_integration_breakpoints_highS1T3_medD3.tsv`).
+  - `<sample>_locus_rank<N>_<chr>_<virus>_arc.png` (600 DPI PNG): Dual Genomic Arc plot (for loci with $\ge$ `plot_min_support_reads` supporting reads).
 - **Consolidated Cohort Master Report**:
   - `cohort_breakpoints_master.tsv`: Generated on the head node after all parallel batch jobs complete via `snakemake cohort_breakpoints_master.tsv --cores 1`.
 
-#### 20-Column Breakpoints TSV Schema (`<sample>_integration_breakpoints.tsv` and `cohort_breakpoints_master.tsv`):
-1. `sample_id` — Sample identifier (e.g. `SS0012978`)
-2. `phase` — Cohort phase tag (e.g. `phase1` or `unknown`)
+#### 22-Column Breakpoints TSV Schema (`<sample>_integration_breakpoints_*.tsv` and `cohort_breakpoints_master.tsv`):
+1. `sample_id` — Sample identifier (e.g. `AN02255`)
+2. `phase` — Cohort phase tag (e.g. `phaseWGS.ASD.Walsh` or `unknown`)
 3. `project` — Cohort project tag (e.g. `base`)
 4. `human_chr` — Human host chromosome (e.g. `chr8`)
 5. `human_coord_window` — Spanned human genomic interval (e.g. `chr8:128748200-128748950`)
-6. `human_breakpoint_est` — Exact split junction or median human coordinate (e.g. `128748575`)
-7. `viral_accession` — NCBI Viral Reference Accession ID (e.g. `NC_001357.1`)
-8. `viral_name_sanitized` — Human-readable viral species name (e.g. `Human papillomavirus type 18`)
-9. `viral_coord_window` — Spanned viral genomic interval (e.g. `NC_001357.1:3100-3450`)
-10. `viral_breakpoint_est` — Exact split junction or median viral coordinate (e.g. `3275`)
-11. `orientation` — Structural orientation (`colinear` or `inverted`)
-12. `discordant_read_count` — Supporting discordant read pair count
-13. `split_read_count` — Supporting chimeric split read count
-14. `total_evidence_reads` — Total supporting reads (`discordant_read_count` + `split_read_count`)
-15. `confidence` — Categorical confidence tier (`High`, `Medium`, or `Low`)
-16. `intragenic_element` — Intragenic gene symbol if breakpoint falls within a gene body (or `NA`)
-17. `upstream_element` — Nearest upstream gene symbol (e.g. `PVT1`)
-18. `upstream_distance_bp` — Distance in bp to nearest upstream gene (e.g. `-1420`)
-19. `downstream_element` — Nearest downstream gene symbol (e.g. `MYC`)
-20. `downstream_distance_bp` — Distance in bp to nearest downstream gene (e.g. `+5230`)
+6. `human_breakpoint_est` — Exact split junction or cluster midpoint human coordinate (e.g. `128748575`)
+7. `viral_accession` — NCBI Viral Reference Accession ID (e.g. `NC_001664`)
+8. `viral_name_sanitized` — Human-readable viral species name
+9. `report_viral_mapped_reads` — Qualifying mapped viral read count from the merged final report TSV
+10. `report_shannon_evenness_j` — Qualifying Shannon evenness ($J$) from the merged final report TSV
+11. `viral_coord_window` — Spanned viral genomic interval (e.g. `NC_001664:3100-3450`)
+12. `viral_breakpoint_est` — Exact split junction or cluster midpoint viral coordinate (e.g. `3275`)
+13. `orientation` — Structural orientation (`colinear` or `inverted`)
+14. `discordant_read_count` — Supporting discordant read pair count
+15. `split_read_count` — Supporting chimeric split read count
+16. `total_evidence_reads` — Total supporting reads (`discordant_read_count` + `split_read_count`)
+17. `confidence` — Categorical confidence tier (`High`, `Medium`, or `Low`)
+18. `intragenic_element` — Intragenic gene symbol if breakpoint falls within a gene body (or `NA`)
+19. `upstream_element` — Nearest upstream gene symbol (e.g. `PVT1`)
+20. `upstream_distance_bp` — Distance in bp to nearest upstream gene (e.g. `-1420`)
+21. `downstream_element` — Nearest downstream gene symbol (e.g. `MYC`)
+22. `downstream_distance_bp` — Distance in bp to nearest downstream gene (e.g. `+5230`)
 
 ---
 
